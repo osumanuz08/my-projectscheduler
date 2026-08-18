@@ -1,0 +1,84 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck --workspaces --if-present
+
+  unit:
+    runs-on: ubuntu-latest
+    env:
+      # app.test.ts boots the Express app, which loads config (and constructs a
+      # lazy pg pool) at import time. The health test never queries the DB, so a
+      # placeholder connection string is all the config schema needs.
+      DATABASE_URL: postgres://scheduler:scheduler@localhost:5432/scheduler
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run test -w @scheduler/shared
+      - run: npm run test -w @scheduler/api -- src/app.test.ts
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: scheduler
+          POSTGRES_PASSWORD: scheduler
+          POSTGRES_DB: scheduler
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U scheduler"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://scheduler:scheduler@localhost:5432/scheduler
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: psql "$DATABASE_URL" -f docker/postgres/init/01-extensions.sql
+      - run: npm run build -w @scheduler/shared
+      - run: npm run build -w @scheduler/db
+      - run: npm run test -w @scheduler/db
+      - run: npm run test -w @scheduler/api
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run build -w @scheduler/shared && npm run build -w @scheduler/db
+      - run: docker compose up -d --build
+      - name: Wait for API (migrations run on startup)
+        run: |
+          for i in $(seq 1 40); do
+            if curl -fsS http://localhost:4000/api/services >/dev/null 2>&1; then echo "api up"; break; fi
+            sleep 3
+          done
+      - run: DATABASE_URL=postgres://scheduler:scheduler@localhost:5432/scheduler npm run db:seed -w @scheduler/db
+      - run: DATABASE_URL=postgres://scheduler:scheduler@localhost:5432/scheduler npx tsx apps/api/scripts/create-admin.ts
+      - name: Wait for web to be ready
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3001 >/dev/null 2>&1; then echo "web up"; break; fi
+            sleep 2
+          done
+      - run: npm exec -w @scheduler/web -- playwright install --with-deps chromium
+      - run: WEB_URL=http://localhost:3001 API_URL=http://localhost:4000 npm run e2e -w @scheduler/web
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: playwright-report, path: apps/web/playwright-report }
+
